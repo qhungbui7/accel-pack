@@ -26,7 +26,8 @@ AccelPack optimizes execution to:
 - **Minimize opened instances** via heuristic packing (preserving untouched nodes for future workloads).
 - **Level loads between accelerators** on the same instance to minimize idle-device billing waste.
 - **Enforce hard session timeouts, reset deadlines, and safety margins** ($M_a \\le S_{\\max}$, $Q_{\\text{billed}} \\le Q_{\\text{rem}} - \\beta$).
-- **Respect hardware boundaries** (CPU cores, RAM/RSS, accelerator VRAM per device, and target hardware classes).
+- **Respect hardware boundaries** (CPU cores, RAM/RSS, accelerator VRAM per device, output disk caps `max_output_gb`, and target hardware classes).
+- **Model real cloud queue & pre-extraction constraints** via `expected_queue_wait_h`, `account_priority_tier`, `debit_rate=0.0` free CPU prerequisite pools, and optional zero-dependency provider helpers (`accelpack.providers.kaggle`).
 
 > **Scope Note (v0.2):** AccelPack schedules independent single-device jobs (`Job.device_count == 1`) across multi-device instances, supporting multiple concurrent worker slots per device with empirical slowdown factors. Multi-device single-job gang scheduling (`Job.device_count != 1`, e.g., single jobs spanning multiple GPUs via DDP or FSDP) raises `NotImplementedError` and is not supported in v0.2.
 

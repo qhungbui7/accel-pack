@@ -215,3 +215,26 @@ reconciler.record_job(
     estimator=estimator,  # Continuously calibrates estimator with moving average
 )
 ```
+
+## 5. Optional Kaggle Provider Helpers & Queue Calibration
+
+For Kaggle-backed fleets, `accelpack.providers.kaggle` provides optional pure-stdlib utilities (with lazy `kagglesdk` import only for live API calls):
+
+```python
+from accelpack.providers.kaggle import (
+    DEFAULT_T4X2_WORKER_ENV,
+    build_kaggle_instances,
+    discover_env_tokens,
+    parse_quota_statistics,
+    prune_thin_artifacts,
+    recommend_packing_granularity,
+    retry_with_backoff,
+    verify_archive_members,
+)
+```
+
+Run the anonymized production workload benchmarks with:
+
+```bash
+python benchmarks/production_workloads.py
+```

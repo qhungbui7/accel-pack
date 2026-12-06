@@ -46,6 +46,7 @@ class AccelPackScheduler:
         schedule_across_reset: bool = False,
         reset_replenished_quota_h: float = 30.0,
         auto_expand_sessions: bool = False,
+        queue_wait_penalty_weight: float = 1.0,
     ):
         """
         Args:
@@ -71,6 +72,7 @@ class AccelPackScheduler:
             reset_replenished_quota_h: Authoritative quota replenished at reset_at boundary (default: 30.0h).
             auto_expand_sessions: If True, automatically expand accounts whose usable quota exceeds max_session_h
                                   into sequential chained sessions.
+            queue_wait_penalty_weight: Weight applied to expected_queue_wait_h during placement scoring.
         """
         self.strategy = strategy
         self.objective = objective
@@ -89,6 +91,9 @@ class AccelPackScheduler:
         self.schedule_across_reset = schedule_across_reset
         self.reset_replenished_quota_h = reset_replenished_quota_h
         self.auto_expand_sessions = auto_expand_sessions
+        if not isinstance(queue_wait_penalty_weight, (int, float)) or not math.isfinite(queue_wait_penalty_weight) or queue_wait_penalty_weight < 0:
+            raise ValueError(f"queue_wait_penalty_weight must be a finite non-negative number, got {queue_wait_penalty_weight}")
+        self.queue_wait_penalty_weight = float(queue_wait_penalty_weight)
 
     def _normalize_account_quotas(self, instances: List[Instance]) -> List[Instance]:
         """Ensures every account pool has exactly one authoritative quota balance."""
@@ -133,6 +138,9 @@ class AccelPackScheduler:
                 continue
 
             inst = inst_list[0]
+            if inst.debit_rate == 0.0:
+                expanded_instances.append(inst)
+                continue
             session_limit = self.max_session_h if self.max_session_h is not None else inst.max_session_h
 
             # Calculate total usable quota for sizing sessions
@@ -196,6 +204,8 @@ class AccelPackScheduler:
                         depends_on=prev_id,
                         parent_job_id=j.job_id,
                         segment_index=idx,
+                        output_gb=j.output_gb,
+                        extra_setup_h=j.extra_setup_h,
                         metadata={
                             **j.metadata,
                             "parent_job_id": j.job_id,
@@ -390,11 +400,11 @@ class AccelPackScheduler:
             external_prereq_inst_ids.add(prereq_iid)
 
         if not external_prereq_inst_ids:
-            return 0.0
+            return candidate_ip.instance.expected_queue_wait_h
 
         # Calculate finish times of those external prerequisite instances
         _, finish_times = ExecutionPlan(instance_plans=all_plans).instance_schedule_timings()
-        return max((finish_times.get(p_id, 0.0) for p_id in external_prereq_inst_ids), default=0.0)
+        return max((finish_times.get(p_id, 0.0) for p_id in external_prereq_inst_ids), default=0.0) + candidate_ip.instance.expected_queue_wait_h
 
     def schedule(
         self,
@@ -462,11 +472,10 @@ class AccelPackScheduler:
         sorted_jobs = self._order_jobs(schedulable_jobs)
         total_work_h = sum(j.duration_h for j in sorted_jobs)
 
-        # 4. Sort candidate instances by remaining quota descending, preserving stable order on ties
+        # 4. Sort candidate instances by priority tier ascending, queue wait ascending, then remaining quota descending
         candidate_instances = sorted(
             normalized_instances,
-            key=lambda inst: inst.remaining_quota_h,
-            reverse=True,
+            key=lambda inst: (inst.account_priority_tier, inst.expected_queue_wait_h, -inst.remaining_quota_h),
         )
 
         if self.strategy == PackingStrategy.BALANCE:
@@ -508,7 +517,8 @@ class AccelPackScheduler:
             for d in range(inst.device_count)
             for s in range(num_slots)
         ]
-        return InstancePlan(instance=inst, slots=slots, setup_overhead_h=self.setup_overhead_h)
+        eff_setup_h = inst.setup_overhead_h if inst.setup_overhead_h is not None else self.setup_overhead_h
+        return InstancePlan(instance=inst, slots=slots, setup_overhead_h=eff_setup_h)
 
     def _get_account_id(self, inst: Instance) -> str:
         return inst.account_id or inst.instance_id
@@ -520,12 +530,16 @@ class AccelPackScheduler:
             if job.hardware_class.strip().lower() != inst.hardware_class.strip().lower():
                 return False
 
-        # Standalone VRAM ceiling
-        if (job.vram_gb + self.safety_vram_margin_gb) > inst.vram_per_device_gb:
+        # Standalone VRAM ceiling (only applies when job requires VRAM)
+        if job.vram_gb > 0 and (job.vram_gb + self.safety_vram_margin_gb) > inst.vram_per_device_gb:
             return False
 
         # Standalone RAM ceiling
         if (job.ram_gb + self.safety_ram_margin_gb) > inst.host_ram_gb:
+            return False
+
+        # Standalone output disk ceiling
+        if inst.max_output_gb is not None and job.output_gb > inst.max_output_gb:
             return False
 
         return True
@@ -560,7 +574,8 @@ class AccelPackScheduler:
             dev_loads[d] = d_load
 
         max_load = max(dev_loads.values(), default=0.0)
-        makespan = max_load + (self.setup_overhead_h if max_load > 0 else 0.0)
+        eff_setup_h = ip.setup_overhead_h + max(ip.extra_setup_h, job.extra_setup_h)
+        makespan = max_load + (eff_setup_h if max_load > 0 else 0.0)
         billed = inst.debit_rate * makespan
 
         # Aggregate CPU oversubscription estimate
@@ -673,6 +688,8 @@ class AccelPackScheduler:
         """Evaluates quota feasibility for placing candidate_job on candidate_ip,
         supporting tail-session overdraft and reset-boundary straddling."""
         inst = candidate_ip.instance
+        if inst.debit_rate == 0.0:
+            return True, inst.remaining_quota_h
         acc_id = self._get_account_id(inst)
         session_limit = self.max_session_h if self.max_session_h is not None else inst.max_session_h
 
@@ -831,16 +848,18 @@ class AccelPackScheduler:
                         # Prioritize packing into already-active instances & devices to maximize useful work per billed hour
                         current_work = ip.total_work_h
                         new_work = current_work + job.duration_h
-                        new_efficiency = (new_work / hyp_billed) if hyp_billed > 0 else 0.0
+                        new_efficiency = (new_work / hyp_billed) if hyp_billed > 0 else (new_work * 1e6)
 
                         partner_rank = 0 if ip.is_active else 1
                         is_active_device = any(s.load_h > 0 for s in ip.slots if s.device_index == slot.device_index)
                         device_pref = 0 if is_active_device else 1
 
-                        # Sort by: partner_rank (prefer active nodes), -new_efficiency, device_pref, weighted cpu_penalty
+                        # Sort by: partner_rank, account_priority_tier, -new_efficiency, weighted queue wait, device_pref, cpu_penalty
                         candidate_choices.append((
                             partner_rank,
+                            inst.account_priority_tier,
                             -round(new_efficiency, 4),
+                            round(self.queue_wait_penalty_weight * inst.expected_queue_wait_h, 3),
                             device_pref,
                             round(self.cpu_penalty_weight * cpu_penalty, 3),
                             ip,
@@ -853,8 +872,11 @@ class AccelPackScheduler:
                         is_filling_idle = currently_active and slot.load_h == 0 and any(s.load_h > 0 for s in ip.slots)
                         partner_rank = 0 if is_filling_idle else 1
 
-                        # Priority 2: Direct work to instance/account with highest remaining quota after billing
-                        quota_bin = -round(post_quota_rem, 2)
+                        # Priority 2: Direct work to lower priority tier and higher effective remaining quota (penalized by queue wait)
+                        effective_quota_bin = -round(
+                            post_quota_rem - (self.queue_wait_penalty_weight * inst.expected_queue_wait_h),
+                            2,
+                        )
 
                         # Priority 3: Normalized device imbalance + dimensionless CPU contention penalty
                         dev_loads = list(hyp_dev_loads.values())
@@ -863,7 +885,14 @@ class AccelPackScheduler:
                         norm_imbalance = hyp_imbalance / max(1.0, max_l)
                         score = norm_imbalance + self.cpu_penalty_weight * cpu_penalty
 
-                        candidate_choices.append((partner_rank, quota_bin, round(score, 4), ip, slot))
+                        candidate_choices.append((
+                            partner_rank,
+                            inst.account_priority_tier,
+                            effective_quota_bin,
+                            round(score, 4),
+                            ip,
+                            slot,
+                        ))
 
             if candidate_choices:
                 candidate_choices.sort(key=lambda item: item[:-2])
@@ -890,7 +919,7 @@ class AccelPackScheduler:
         unassigned_jobs: List[Job] = []
 
         for job in sorted_jobs:
-            best_slot: Optional[Tuple[float, InstancePlan, DeviceSlot]] = None
+            best_slot: Optional[Tuple[Tuple[int, float], InstancePlan, DeviceSlot]] = None
 
             for ip in active_plans:
                 inst = ip.instance
@@ -930,7 +959,11 @@ class AccelPackScheduler:
                         continue
 
                     norm_slot_load = slot.load_h / max(1.0, session_limit)
-                    slot_score = norm_slot_load + self.cpu_penalty_weight * cpu_penalty
+                    queue_norm = self.queue_wait_penalty_weight * (inst.expected_queue_wait_h / max(1.0, session_limit))
+                    slot_score = (
+                        inst.account_priority_tier,
+                        norm_slot_load + self.cpu_penalty_weight * cpu_penalty + queue_norm,
+                    )
                     if best_slot is None or slot_score < best_slot[0]:
                         best_slot = (slot_score, ip, slot)
 
@@ -966,15 +999,16 @@ class AccelPackScheduler:
             if job.hardware_class.strip().lower() != inst.hardware_class.strip().lower():
                 return False
 
-        # 2. Device-specific VRAM constraint
-        current_dev_vram = 0.0
-        for s in ip.slots:
-            if s.device_index == candidate_slot.device_index:
-                slot_vram = max(s.peak_vram_gb, job.vram_gb) if s is candidate_slot else s.peak_vram_gb
-                current_dev_vram += slot_vram
+        # 2. Device-specific VRAM constraint (only applies when job or device has VRAM demand)
+        if job.vram_gb > 0:
+            current_dev_vram = 0.0
+            for s in ip.slots:
+                if s.device_index == candidate_slot.device_index:
+                    slot_vram = max(s.peak_vram_gb, job.vram_gb) if s is candidate_slot else s.peak_vram_gb
+                    current_dev_vram += slot_vram
 
-        if (current_dev_vram + self.safety_vram_margin_gb) > inst.vram_per_device_gb:
-            return False
+            if (current_dev_vram + self.safety_vram_margin_gb) > inst.vram_per_device_gb:
+                return False
 
         # 3. Host-level RAM constraint (Within candidate_slot, jobs run sequentially: max(peak, job))
         current_host_ram = 0.0
@@ -985,7 +1019,11 @@ class AccelPackScheduler:
         if (current_host_ram + self.safety_ram_margin_gb) > inst.host_ram_gb:
             return False
 
-        # 4. Host-level CPU constraint
+        # 4. Output disk ceiling
+        if inst.max_output_gb is not None and (ip.total_output_gb + job.output_gb) > inst.max_output_gb:
+            return False
+
+        # 5. Host-level CPU constraint
         current_host_cpu = 0.0
         for s in ip.slots:
             slot_cpu = max(s.peak_cpu_cores, job.cpu_cores) if s is candidate_slot else s.peak_cpu_cores

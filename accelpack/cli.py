@@ -123,6 +123,12 @@ def main() -> int:
         action="store_true",
         help="Automatically expand accounts with quota exceeding max_session_h into sequential sessions",
     )
+    parser.add_argument(
+        "--queue-wait-penalty-weight",
+        type=float,
+        default=1.0,
+        help="Penalty weight for expected_queue_wait_h during placement scoring (default: 1.0)",
+    )
     parser.add_argument("--allow-partial", action="store_true", help="Allow partial scheduling without error")
     parser.add_argument("--skip-preflight", action="store_true", help="Skip preflight validation")
     parser.add_argument("--ignore-blockers", action="store_true", help="Proceed with scheduling even if preflight has blockers")
@@ -226,6 +232,10 @@ def main() -> int:
                 peak_ram_gb=run_data.get("peak_ram_gb"),
                 cpu_busy_pct=run_data.get("cpu_busy_pct"),
                 estimator=estimator,
+                account_id=run_data.get("account_id"),
+                queue_wait_h=run_data.get("queue_wait_h"),
+                submitted_utc=run_data.get("submitted_utc"),
+                started_utc=run_data.get("started_utc"),
             )
             history_persisted = True
             print(f"[OK] Recorded completed job {run_data['job_id']} (run_id: {run_data['run_id']}) into history.")
@@ -312,6 +322,10 @@ def main() -> int:
                 hardware_class=i.get("hardware_class", "nvidia_t4"),
                 concurrency_slowdown_factors=i.get("concurrency_slowdown_factors", {1: 1.0, 2: 1.30, 3: 1.65, 4: 2.0}),
                 max_cpu_oversubscription_ratio=i.get("max_cpu_oversubscription_ratio"),
+                expected_queue_wait_h=i.get("expected_queue_wait_h", 0.0),
+                account_priority_tier=i.get("account_priority_tier", 0),
+                max_output_gb=i.get("max_output_gb"),
+                setup_overhead_h=i.get("setup_overhead_h"),
                 metadata=i.get("metadata", {}),
             )
             for i in instances_data
@@ -353,6 +367,8 @@ def main() -> int:
                     depends_on=j.get("depends_on"),
                     parent_job_id=j.get("parent_job_id"),
                     segment_index=j.get("segment_index"),
+                    output_gb=j.get("output_gb", 0.0),
+                    extra_setup_h=j.get("extra_setup_h", 0.0),
                     metadata=j.get("metadata", {}),
                 )
             )
@@ -394,6 +410,7 @@ def main() -> int:
         schedule_across_reset=args.schedule_across_reset,
         reset_replenished_quota_h=args.reset_replenished_quota,
         auto_expand_sessions=args.auto_expand_sessions,
+        queue_wait_penalty_weight=args.queue_wait_penalty_weight,
     )
 
     try:

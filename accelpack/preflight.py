@@ -138,28 +138,45 @@ class PreflightValidator:
                 )
 
             account_quota = min(quotas)
-            usable_q = max(0.0, account_quota - self.min_quota_buffer_h)
-            if self.allow_tail_overdraft:
-                max_sess = max(i.max_session_h for i in inst_list)
-                avg_debit = sum(i.debit_rate for i in inst_list) / len(inst_list)
-                usable_q += max_sess * avg_debit
-            if self.schedule_across_reset:
-                usable_q += self.reset_replenished_quota_h
-            total_usable_quota += usable_q
+            is_free_pool = all(i.debit_rate == 0.0 for i in inst_list)
+            if is_free_pool:
+                usable_q = 0.0
+            else:
+                usable_q = max(0.0, account_quota - self.min_quota_buffer_h)
+                if self.allow_tail_overdraft:
+                    max_sess = max(i.max_session_h for i in inst_list)
+                    avg_debit = sum(i.debit_rate for i in inst_list) / len(inst_list)
+                    usable_q += max_sess * avg_debit
+                if self.schedule_across_reset:
+                    usable_q += self.reset_replenished_quota_h
+                total_usable_quota += usable_q
 
-            if account_quota <= self.min_quota_buffer_h and not self.allow_tail_overdraft and not self.schedule_across_reset:
+                if account_quota <= self.min_quota_buffer_h and not self.allow_tail_overdraft and not self.schedule_across_reset:
+                    issues.append(
+                        PreflightIssue(
+                            severity="WARNING",
+                            code="QUOTA_BUFFER_EXHAUSTED",
+                            message=f"Account '{acc_id}' remaining quota ({account_quota:.2f}h) is below safety buffer ({self.min_quota_buffer_h:.2f}h).",
+                            target_id=acc_id,
+                            remediation="Reserve this account for emergency diagnostics or await quota reset window.",
+                        )
+                    )
+
+        # Reset timestamp and queue-latency checks
+        for inst in instances:
+            if inst.expected_queue_wait_h >= 1.0:
                 issues.append(
                     PreflightIssue(
                         severity="WARNING",
-                        code="QUOTA_BUFFER_EXHAUSTED",
-                        message=f"Account '{acc_id}' remaining quota ({account_quota:.2f}h) is below safety buffer ({self.min_quota_buffer_h:.2f}h).",
-                        target_id=acc_id,
-                        remediation="Reserve this account for emergency diagnostics or await quota reset window.",
+                        code="HIGH_EXPECTED_QUEUE_WAIT",
+                        message=(
+                            f"Instance '{inst.instance_id}' declares high expected queue wait "
+                            f"({inst.expected_queue_wait_h:.2f}h, tier={inst.account_priority_tier})."
+                        ),
+                        target_id=inst.instance_id,
+                        remediation="Prefer low-wait primary accounts for critical-path jobs.",
                     )
                 )
-
-        # Reset timestamp checks
-        for inst in instances:
             enforce_this_reset = (self.enforce_reset_deadline or inst.must_finish_before_reset) and not (self.schedule_across_reset and not inst.must_finish_before_reset)
             if enforce_this_reset and not inst.reset_at:
                 issues.append(
@@ -238,13 +255,22 @@ class PreflightValidator:
                 )
             )
 
-        # Plan-compatible quota estimation (Advisory estimate)
-        if instances and jobs:
-            total_slots = sum(inst.max_concurrent_workers for inst in instances)
-            avg_debit = sum(inst.debit_rate for inst in instances) / len(instances)
-            est_billed_quota_h = (total_work_h / max(1, total_slots // len(instances))) * avg_debit
+        # Plan-compatible quota estimation (Advisory estimate across paid instances only)
+        paid_instances = [inst for inst in instances if inst.debit_rate > 0]
+        if paid_instances and jobs:
+            paid_work_h = sum(
+                j.duration_h
+                for j in jobs
+                if any(
+                    j.hardware_class is None or inst.hardware_class.strip().lower() == j.hardware_class.strip().lower()
+                    for inst in paid_instances
+                )
+            )
+            total_slots = sum(inst.max_concurrent_workers for inst in paid_instances)
+            avg_debit = sum(inst.debit_rate for inst in paid_instances) / len(paid_instances)
+            est_billed_quota_h = (paid_work_h / max(1, total_slots // len(paid_instances))) * avg_debit
 
-            if est_billed_quota_h > total_usable_quota:
+            if est_billed_quota_h > 0.0 and est_billed_quota_h > total_usable_quota:
                 issues.append(
                     PreflightIssue(
                         severity="WARNING",
@@ -318,6 +344,25 @@ class PreflightValidator:
                         remediation="Reduce batch size, sequence rollout length, or precision.",
                     )
                 )
+
+            # Check output disk ceiling when all compatible instances declare max_output_gb
+            if job.output_gb > 0 and compatible_instances and all(
+                inst.max_output_gb is not None for inst in compatible_instances
+            ):
+                max_disk_gb = max(float(inst.max_output_gb) for inst in compatible_instances if inst.max_output_gb is not None)
+                if job.output_gb > max_disk_gb:
+                    issues.append(
+                        PreflightIssue(
+                            severity="BLOCKER",
+                            code="JOB_EXCEEDS_OUTPUT_DISK",
+                            message=(
+                                f"Job requires {job.output_gb:.2f} GB output disk, exceeding compatible instance "
+                                f"limit ({max_disk_gb:.2f} GB)."
+                            ),
+                            target_id=job.job_id,
+                            remediation="Prune checkpoints/intermediate artifacts or split output across jobs.",
+                        )
+                    )
 
         passed = not any(i.severity == "BLOCKER" for i in issues)
 

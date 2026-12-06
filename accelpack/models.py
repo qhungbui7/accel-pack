@@ -37,12 +37,20 @@ class Job:
     depends_on: Optional[str] = None          # Prerequisite job_id that must complete before this job
     parent_job_id: Optional[str] = None       # ID of original unsegmented job
     segment_index: Optional[int] = None       # 0-indexed sequence position for checkpoint segments
+    output_gb: float = 0.0                    # Expected output disk usage in GB
+    extra_setup_h: float = 0.0                # Extra one-time container data-staging overhead in hours
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if not isinstance(self.duration_h, (int, float)) or not math.isfinite(self.duration_h) or self.duration_h <= 0:
             raise ValueError(f"Job duration must be a finite positive number, got {self.duration_h}")
-        for name, val in [("vram_gb", self.vram_gb), ("ram_gb", self.ram_gb), ("cpu_cores", self.cpu_cores)]:
+        for name, val in [
+            ("vram_gb", self.vram_gb),
+            ("ram_gb", self.ram_gb),
+            ("cpu_cores", self.cpu_cores),
+            ("output_gb", self.output_gb),
+            ("extra_setup_h", self.extra_setup_h),
+        ]:
             if not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
                 raise ValueError(f"{name} must be a finite non-negative number, got {val}")
         if not isinstance(self.priority, (int, float)) or not math.isfinite(self.priority) or self.priority <= 0:
@@ -100,6 +108,10 @@ class Instance:
         default_factory=lambda: {1: 1.0, 2: 1.30, 3: 1.65, 4: 2.0}
     )
     max_cpu_oversubscription_ratio: Optional[float] = None
+    expected_queue_wait_h: float = 0.0
+    account_priority_tier: int = 0
+    max_output_gb: Optional[float] = None
+    setup_overhead_h: Optional[float] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
@@ -112,6 +124,7 @@ class Instance:
             ("host_ram_gb", self.host_ram_gb),
             ("host_cpu_cores", self.host_cpu_cores),
             ("debit_rate", self.debit_rate),
+            ("expected_queue_wait_h", self.expected_queue_wait_h),
         ]:
             if not isinstance(val, (int, float)) or not math.isfinite(val):
                 raise ValueError(f"{name} must be a finite number, got {val}")
@@ -121,8 +134,18 @@ class Instance:
             raise ValueError(f"max_session_h must be > 0, got {self.max_session_h}")
         if self.slots_per_device <= 0:
             raise ValueError(f"slots_per_device must be > 0, got {self.slots_per_device}")
-        if self.debit_rate <= 0:
-            raise ValueError(f"debit_rate must be > 0, got {self.debit_rate}")
+        if self.debit_rate < 0:
+            raise ValueError(f"debit_rate must be >= 0, got {self.debit_rate}")
+        if self.expected_queue_wait_h < 0:
+            raise ValueError(f"expected_queue_wait_h must be >= 0, got {self.expected_queue_wait_h}")
+        if not isinstance(self.account_priority_tier, int) or isinstance(self.account_priority_tier, bool):
+            raise ValueError(f"account_priority_tier must be an int, got {self.account_priority_tier}")
+        if self.max_output_gb is not None:
+            if not isinstance(self.max_output_gb, (int, float)) or not math.isfinite(self.max_output_gb) or self.max_output_gb <= 0:
+                raise ValueError(f"max_output_gb must be a finite positive number, got {self.max_output_gb}")
+        if self.setup_overhead_h is not None:
+            if not isinstance(self.setup_overhead_h, (int, float)) or not math.isfinite(self.setup_overhead_h) or self.setup_overhead_h < 0:
+                raise ValueError(f"setup_overhead_h must be a finite non-negative number, got {self.setup_overhead_h}")
 
         # Normalize and validate concurrency_slowdown_factors (coerce string keys from JSON to int)
         normalized_factors: Dict[int, float] = {}
@@ -237,10 +260,18 @@ class InstancePlan:
         return max(self.device_loads_h.values(), default=0.0)
 
     @property
+    def extra_setup_h(self) -> float:
+        return max((j.extra_setup_h for s in self.slots for j in s.jobs), default=0.0)
+
+    @property
+    def total_output_gb(self) -> float:
+        return sum(j.output_gb for s in self.slots for j in s.jobs)
+
+    @property
     def makespan_h(self) -> float:
         if not self.is_active:
             return 0.0
-        return self.max_device_load_h + self.setup_overhead_h
+        return self.max_device_load_h + self.setup_overhead_h + self.extra_setup_h
 
     @property
     def billed_resource_h(self) -> float:
@@ -360,6 +391,7 @@ class ExecutionPlan:
         start_times: Dict[str, float] = {}
         finish_times: Dict[str, float] = {}
         makespans = {ip.instance.instance_id: ip.makespan_h for ip in self.active_instances}
+        queue_waits = {ip.instance.instance_id: ip.instance.expected_queue_wait_h for ip in self.active_instances}
 
         remaining = set(inst_prereqs.keys())
         while remaining:
@@ -372,7 +404,7 @@ class ExecutionPlan:
                 )
 
             for i in ready:
-                t_start = max([finish_times[p] for p in inst_prereqs[i]], default=0.0)
+                t_start = max([finish_times[p] for p in inst_prereqs[i]], default=0.0) + queue_waits[i]
                 start_times[i] = t_start
                 finish_times[i] = t_start + makespans[i]
                 remaining.remove(i)
@@ -491,11 +523,16 @@ class ExecutionPlan:
 
             shared_quota_rem = acct_rem_map.get(acc_id, ip.quota_remaining_after_h)
             od_note = f" (+{overdraft_map[acc_id]:.2f}h Overdraft)" if overdraft_map.get(acc_id, 0.0) > 0 else ""
+            queue_note = (
+                f" | Queue Wait: {acc.expected_queue_wait_h:.2f}h, Tier: {acc.account_priority_tier}"
+                if (acc.expected_queue_wait_h > 0 or acc.account_priority_tier != 0)
+                else ""
+            )
             lines.append(
                 f"[{acc.instance_id} (Account: {acc.account_id})] {timing_info} | "
                 f"Billed: {ip.billed_resource_h:.2f}h | "
                 f"Account Quota Remaining: {shared_quota_rem:.2f}h{od_note} | "
-                f"Workers: {ip.peak_concurrent_workers}/{acc.max_concurrent_workers}"
+                f"Workers: {ip.peak_concurrent_workers}/{acc.max_concurrent_workers}{queue_note}"
             )
             lines.append(f"  CPU Demand: {cpu_status}")
 

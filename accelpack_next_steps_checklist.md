@@ -54,7 +54,7 @@ Use this as the implementation checklist for the next iteration.
 
 ## P7 — Dynamic platform policies, queue-latency awareness & CPU pre-extraction
 Reference: [docs/KAGGLE_SCHEDULER_OBSERVATIONS.md](docs/KAGGLE_SCHEDULER_OBSERVATIONS.md)
-- [ ] Parse live `totalTimeAllowed` (e.g., `6h` vs `30h` dynamic caps) and sanitize malformed duration strings (`"16105.650712.0s"`) in preflight.
-- [ ] Add `expected_queue_wait_h` / `account_priority_tier` calibrated from live `submitted_utc -> running_utc` telemetry so critical-path jobs prioritize proven low-wait accounts over deprioritized secondary accounts.
-- [ ] Support `0 GPU-quota` CPU pre-extraction jobs as explicit `depends_on` prerequisite stages and scale `setup_overhead_h` with dataset size.
+- [x] Parse live `totalTimeAllowed` (e.g., `6h` vs `30h` dynamic caps) and sanitize malformed duration strings (`"16105.650712.0s"`) in preflight.
+- [x] Add `expected_queue_wait_h` / `account_priority_tier` calibrated from live `submitted_utc -> running_utc` telemetry so critical-path jobs prioritize proven low-wait accounts over deprioritized secondary accounts.
+- [x] Support `0 GPU-quota` CPU pre-extraction jobs as explicit `depends_on` prerequisite stages and scale `setup_overhead_h` with dataset size.
 - [ ] Append dated rows to `docs/KAGGLE_SCHEDULER_OBSERVATIONS.md` whenever Kaggle quota, queue, or billing algorithms change.

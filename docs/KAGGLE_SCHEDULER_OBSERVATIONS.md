@@ -42,3 +42,9 @@
 | `2026-12-06` | Queue wait (`T4 x2` & `P100`) | `primary_account` `< 20s`; newer `secondary_account_1..5` `9h+ QUEUED` even with 0 datasets | Uniform zero queue wait across accounts | Add `expected_queue_wait_h` / `account_priority_tier` (`P7`) |
 | `2026-12-06` | `warm_cache` I/O scaling | `84.25%` DataLoader wait; serial cache `> 12h` at `n=158` | Constant `setup_overhead_h` (`~0.1h`) | Support `0 GPU-quota` CPU pre-extract `depends_on` stage (`P7`) |
 | `2026-12-06` | API cancel & secrets | `delete_kernel` frees `QUEUED` slots; `kernels push` wipes attached Secrets | Manual UI cancel only; persistent Secrets | Documented in preflight/fleet integration (`Obs-4`) |
+
+## Implemented Engine & Provider Support
+
+- Core scheduler & models (`accelpack/models.py`, `accelpack/scheduler.py`, `accelpack/preflight.py`, `accelpack/reconciliation.py`): `expected_queue_wait_h`, `account_priority_tier`, `max_output_gb`, per-instance `setup_overhead_h`, per-job `extra_setup_h` / `output_gb`, `debit_rate=0.0` free CPU prerequisite pools, and EMA queue-wait calibration from `submitted_utc`/`started_utc`.
+- Optional zero-dependency Kaggle provider helpers (`accelpack/providers/kaggle.py`): dynamic `totalTimeAllowed` parsing, malformed double-decimal duration sanitization, env-token discovery, `ApiDeleteKernelRequest` cancel helper, retry/backoff that never duplicates on HTTP `429`, PID-scoped atomic status writes, ZIP verification, and thin artifact cache pruning.
+- Anonymized production benchmarks (`benchmarks/production_workloads.py`): RL 4-vCPU-bound T4x2 concurrency sweep and 6h/week asymmetric-queue + CPU-DAG suite.

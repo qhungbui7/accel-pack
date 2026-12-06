@@ -8,6 +8,7 @@ running separate diagnostic benchmark sessions.
 from __future__ import annotations
 
 import contextlib
+import copy
 try:
     import fcntl
     HAS_FCNTL = True
@@ -34,6 +35,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from accelpack.estimator import ProfileDurationEstimator
+from accelpack.models import Instance
 
 
 def _reject_non_standard_json_constants(c: str) -> None:
@@ -204,6 +206,10 @@ class JobExecutionRecord:
     measured_fps: Optional[float] = None
     missing_telemetry: List[str] = field(default_factory=list)
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    account_id: Optional[str] = None
+    queue_wait_h: Optional[float] = None
+    submitted_utc: Optional[str] = None
+    started_utc: Optional[str] = None
 
 
 @dataclass
@@ -248,7 +254,7 @@ class ExecutionReconciler:
                         dur = r.get("actual_duration_h", 0.0)
                         content_sig = f"{jid}:{ts}:{steps}:{dur}:{idx}"
                         r["run_id"] = f"legacy_{jid}_{idx}_{hashlib.sha256(content_sig.encode('utf-8')).hexdigest()[:8]}"
-                    for num_field in ("predicted_duration_h", "actual_duration_h", "peak_vram_gb", "peak_ram_gb", "cpu_busy_pct", "measured_fps"):
+                    for num_field in ("predicted_duration_h", "actual_duration_h", "peak_vram_gb", "peak_ram_gb", "cpu_busy_pct", "measured_fps", "queue_wait_h"):
                         if num_field in r and r[num_field] is not None:
                             val = float(r[num_field])
                             if not math.isfinite(val):
@@ -286,7 +292,7 @@ class ExecutionReconciler:
                         content_sig = f"{jid}:{ts}:{steps}:{dur}:{idx}"
                         rid = f"legacy_{jid}_{idx}_{hashlib.sha256(content_sig.encode('utf-8')).hexdigest()[:8]}"
                         r["run_id"] = rid
-                    for num_field in ("predicted_duration_h", "actual_duration_h", "peak_vram_gb", "peak_ram_gb", "cpu_busy_pct", "measured_fps"):
+                    for num_field in ("predicted_duration_h", "actual_duration_h", "peak_vram_gb", "peak_ram_gb", "cpu_busy_pct", "measured_fps", "queue_wait_h"):
                         if num_field in r and r[num_field] is not None:
                             val = float(r[num_field])
                             if not math.isfinite(val):
@@ -331,6 +337,10 @@ class ExecutionReconciler:
         peak_ram_gb: Optional[float] = None,
         cpu_busy_pct: Optional[float] = None,
         estimator: Optional[ProfileDurationEstimator] = None,
+        account_id: Optional[str] = None,
+        queue_wait_h: Optional[float] = None,
+        submitted_utc: Optional[str] = None,
+        started_utc: Optional[str] = None,
     ) -> JobExecutionRecord:
         """Records a completed job execution and updates the duration estimator profile idempotently.
         Serializes read, duplicate check, append, and persistence under cross-process file lock.
@@ -365,6 +375,16 @@ class ExecutionReconciler:
                 if cpu_busy_pct is None:
                     missing.append("cpu_busy_pct")
 
+                computed_wait_h = queue_wait_h
+                if computed_wait_h is None and submitted_utc and started_utc:
+                    sub_dt = datetime.fromisoformat(submitted_utc.replace("Z", "+00:00"))
+                    start_dt = datetime.fromisoformat(started_utc.replace("Z", "+00:00"))
+                    computed_wait_h = max(0.0, (start_dt - sub_dt).total_seconds() / 3600.0)
+                if computed_wait_h is not None:
+                    computed_wait_h = float(computed_wait_h)
+                    if not math.isfinite(computed_wait_h) or computed_wait_h < 0:
+                        raise ValueError(f"queue_wait_h must be finite and >= 0, got {computed_wait_h}")
+
                 rec = JobExecutionRecord(
                     job_id=job_id,
                     env_id=env_id,
@@ -383,6 +403,10 @@ class ExecutionReconciler:
                     cpu_busy_pct=cpu_busy_pct,
                     measured_fps=round(actual_fps, 1),
                     missing_telemetry=missing,
+                    account_id=account_id,
+                    queue_wait_h=computed_wait_h,
+                    submitted_utc=submitted_utc,
+                    started_utc=started_utc,
                 )
                 self.history.append(rec)
                 try:
@@ -628,6 +652,41 @@ class ExecutionReconciler:
                 )
                 count += 1
         return ReplayResult(count, migrations_count)
+
+    def get_account_queue_wait_h(
+        self,
+        account_id: str,
+        alpha: Optional[float] = None,
+    ) -> Optional[float]:
+        """Returns EMA of observed queue_wait_h (in hours) for an account, or None if unobserved."""
+        rate = self.learning_rate if alpha is None else alpha
+        ema: Optional[float] = None
+        for rec in self.history:
+            rec_acc = rec.account_id or rec.instance_id
+            if rec_acc == account_id and rec.queue_wait_h is not None:
+                val = float(rec.queue_wait_h)
+                ema = val if ema is None else ((1.0 - rate) * ema + rate * val)
+        return ema
+
+    def calibrate_instances_queue_wait(
+        self,
+        instances: List[Instance],
+        alpha: Optional[float] = None,
+        tier_threshold_h: Optional[float] = None,
+    ) -> List[Instance]:
+        """Returns shallow copies of instances with expected_queue_wait_h (and optional priority tier)
+        calibrated from observed history."""
+        calibrated: List[Instance] = []
+        for inst in instances:
+            inst_copy = copy.copy(inst)
+            acc_id = inst.account_id or inst.instance_id
+            obs_wait = self.get_account_queue_wait_h(acc_id, alpha=alpha)
+            if obs_wait is not None:
+                inst_copy.expected_queue_wait_h = obs_wait
+                if tier_threshold_h is not None:
+                    inst_copy.account_priority_tier = 1 if obs_wait > tier_threshold_h else 0
+            calibrated.append(inst_copy)
+        return calibrated
 
 
 def load_and_validate_profiles(
