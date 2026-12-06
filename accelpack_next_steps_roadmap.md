@@ -178,3 +178,14 @@ Track these from normal executions:
 - Results stratified by GPU hardware class and workers per GPU.
 
 The primary success criterion is **more useful work completed within the available quota and session boundaries without materially increasing failed or interrupted jobs**, not maximizing CPU/GPU utilization by itself.
+
+---
+
+## P7. Dynamic Platform Policies, Queue-Latency Awareness & CPU Pre-Extraction
+
+Empirical multi-account runs (`2026-12-06`, documented in [docs/KAGGLE_SCHEDULER_OBSERVATIONS.md](docs/KAGGLE_SCHEDULER_OBSERVATIONS.md)) showed three platform realities not yet modeled in `accelpack` v0.2:
+
+1. **Dynamic quota caps & malformed strings:** Weekly GPU quotas can shift dynamically (`30h -> 6h` / `21,600s`), and `timeUsed` telemetry can contain malformed double-decimal strings (`"16105.650712.0s"`). Preflight must read live `totalTimeAllowed` and sanitize duration strings.
+2. **Account-tier queue asymmetry:** Established primary accounts can start in `< 20s` while newer secondary accounts stay `QUEUED` for `9+ hours` on both `T4 x2` and `P100` (even with zero datasets). Add `expected_queue_wait_h` / `account_priority_tier` calibrated from `submitted_utc -> running_utc` telemetry so critical-path jobs avoid deprioritized accounts.
+3. **CPU pre-extraction (`0 GPU quota`):** When serial cache warmup exceeds session limits (`84.25%` I/O wait), schedule `0 GPU-quota` CPU pre-extraction shards (`< 18 GB`) as explicit `depends_on` prerequisite stages and scale `setup_overhead_h` with cohort size.
+4. **Living platform change log:** Append dated entries to [docs/KAGGLE_SCHEDULER_OBSERVATIONS.md](docs/KAGGLE_SCHEDULER_OBSERVATIONS.md) whenever Kaggle updates quota, queue, or billing algorithms.

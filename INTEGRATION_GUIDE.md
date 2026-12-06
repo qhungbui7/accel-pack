@@ -14,7 +14,7 @@ This guide establishes the architectural, operational, and data storage requirem
 ```
 
 1. **Preflight Validation (Zero GPU Cost):**  
-   Validate accounts, remaining quotas, reset timestamps, active sessions, and hardware feasibility before making scheduling decisions. **Never start a GPU container solely to run diagnostic checks.**
+   Validate accounts, live quotas (`totalTimeAllowed`, not hardcoded defaults), reset timestamps, queue-priority tiers, active sessions, and hardware feasibility before making scheduling decisions. **Never start a GPU container solely to run diagnostic checks.** See [docs/KAGGLE_SCHEDULER_OBSERVATIONS.md](docs/KAGGLE_SCHEDULER_OBSERVATIONS.md) for current platform quirks and change history.
 2. **Selective Benchmarking:**  
    Run dedicated profiling **only** when expected future compute savings exceed benchmark cost and risk:
    $$\text{Expected Savings} > \text{Profiling Cost} + \text{Risk}$$
